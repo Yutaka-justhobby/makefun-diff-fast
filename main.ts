@@ -22,6 +22,13 @@ const cases = JSON.parse(readFileSync(join(INPUT_DIR, 'cases.json'), 'utf8')) as
   id: string;
   input: unknown;
 }[];
-const answers: unknown[] = [];
-for (const c of cases) answers.push(run(c.input));
-writeFileSync(join(OUTPUT_DIR, 'answers.json'), JSON.stringify(answers));
+
+// The answers are serialized one by one into the array's text: the same bytes JSON.stringify
+// would write for the whole array, without holding a second full copy of every answer as it goes.
+const parts: string[] = ['['];
+for (let i = 0; i < cases.length; i++) {
+  if (i > 0) parts.push(',');
+  parts.push(JSON.stringify(run(cases[i]!.input)));
+}
+parts.push(']');
+writeFileSync(join(OUTPUT_DIR, 'answers.json'), parts.join(''));

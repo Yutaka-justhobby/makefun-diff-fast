@@ -20,46 +20,50 @@
 // run of changes lists its deletions before its insertions; a hunk shows up to 3 kept lines around
 // its runs, and runs at most 6 kept lines apart share one. A line ending its text without a newline
 // is written with one and followed by a "%" line. Identical texts are the header alone.
+//
+// How this engine is built: each text is scanned once, recording every line's start offset and
+// interning the line to an integer id, so the search and the trims compare integers held in typed
+// arrays; the search keeps each level's furthest-reaching row as an Int32Array and walks the
+// winning path back through the rows; the patch slices only the lines it prints, straight from the
+// source texts, into one parts array joined once.
 
 /** Kept lines a hunk shows before and after each run of changes. */
 const CONTEXT = 3;
 
-/** A text's lines, each with its "\n" (the last one without, when the text does not end in one). */
-function splitLines(text) {
-  const lines = [];
+/**
+ * One pass over a text: the start offset of every line and its interned id. Line i of the text
+ * runs from starts[i] to starts[i + 1] (or the text's end), "\n" included when it has one.
+ */
+function scan(text, table) {
+  const starts = [];
+  const raw = [];
   let start = 0;
   for (;;) {
     const nl = text.indexOf('\n', start);
     if (nl === -1) break;
-    lines.push(text.slice(start, nl + 1));
+    starts.push(start);
+    raw.push(text.slice(start, nl + 1));
     start = nl + 1;
   }
-  if (start < text.length) lines.push(text.slice(start));
-  return lines;
-}
-
-/** Every distinct line of both texts numbered, so the search compares integers, not strings. */
-function internAll(oldLines, newLines) {
-  const table = new Map();
-  const pack = (lines) => {
-    const ids = new Array(lines.length);
-    for (let i = 0; i < lines.length; i++) {
-      let id = table.get(lines[i]);
-      if (id === undefined) {
-        id = table.size;
-        table.set(lines[i], id);
-      }
-      ids[i] = id;
+  if (start < text.length) {
+    starts.push(start);
+    raw.push(text.slice(start));
+  }
+  const ids = new Int32Array(raw.length);
+  for (let i = 0; i < raw.length; i++) {
+    let id = table.get(raw[i]);
+    if (id === undefined) {
+      id = table.size;
+      table.set(raw[i], id);
     }
-    return ids;
-  };
-  return [pack(oldLines), pack(newLines)];
+    ids[i] = id;
+  }
+  return { starts: Int32Array.from(starts), ids };
 }
 
 /**
  * The segments of the edit script between the trimmed prefix and suffix: a list of
- * { keep } and { dels, ins } in order. aIds[bLo..] — the middle of the old ids is
- * aIds[aLo, aHi), of the new ids bIds[bLo, bHi).
+ * { keep } and { dels, ins } in order, over the middles aIds[aLo, aHi) and bIds[bLo, bHi).
  */
 function middleSegments(aIds, bIds, aLo, aHi, bLo, bHi) {
   const n = aHi - aLo;
@@ -69,12 +73,14 @@ function middleSegments(aIds, bIds, aLo, aHi, bLo, bHi) {
 
   // rows[d] holds, per diagonal k of that d (index k + d), the furthest x a path of d edits
   // reaches there, or -1 where no path of d edits reaches. Every row is kept: the winning
-  // path is walked back through them at the end.
+  // path is walked back through them at the end. A diagonal outside [-m, n] can hold no path
+  // (its y would fall outside the new text), so the scan of each row starts and ends there.
   const rows = [];
   let foundD = -1;
   let foundK = 0;
   for (let d = 0; d <= n + m && foundD < 0; d++) {
-    const row = new Array(2 * d + 1).fill(-1);
+    const row = new Int32Array(2 * d + 1).fill(-1);
+    rows.push(row);
     if (d === 0) {
       let x = 0;
       while (x < n && x < m && aIds[aLo + x] === bIds[bLo + x]) x++;
@@ -83,40 +89,46 @@ function middleSegments(aIds, bIds, aLo, aHi, bLo, bHi) {
         foundD = 0;
         foundK = 0;
       }
-    } else {
-      const prev = rows[d - 1];
-      for (let k = -d; k <= d; k += 2) {
-        const j = k + d;
-        // The two (d-1)-points this diagonal steps from: k - 1 by a deletion, k + 1 by an insertion.
-        const remX = j >= 2 ? prev[j - 2] : -1;
-        const addX = j <= 2 * d - 2 ? prev[j] : -1;
-        const canDel = remX >= 0 && remX < n;
-        const canIns = addX >= 0 && addX - (k + 1) < m;
-        if (!canDel && !canIns) continue;
-        // The deletion's step lands on remX + 1, the insertion's on addX; the deletion lands
-        // at least as far into the old text exactly when remX >= addX - 1.
-        const byDel = canDel ? remX : -2;
-        const byIns = canIns ? addX - 1 : -2;
-        let x = byDel >= byIns ? remX + 1 : addX;
-        let y = x - k;
-        while (x < n && y < m && aIds[aLo + x] === bIds[bLo + y]) {
-          x++;
-          y++;
-        }
-        row[j] = x;
-        if (x === n && y === m) {
-          foundD = d;
-          foundK = k;
-          break;
-        }
+      continue;
+    }
+    const prev = rows[d - 1];
+    let k = Math.max(-d, -m);
+    if (((k + d) & 1) !== 0) k++;
+    const kEnd = Math.min(d, n);
+    for (; k <= kEnd; k += 2) {
+      const j = k + d;
+      // The two (d-1)-points this diagonal steps from: k - 1 by a deletion, k + 1 by an insertion.
+      const remX = j >= 2 ? prev[j - 2] : -1;
+      const addX = j <= 2 * d - 2 ? prev[j] : -1;
+      const canDel = remX >= 0 && remX < n;
+      const canIns = addX >= 0 && addX - (k + 1) < m;
+      if (!canDel && !canIns) continue;
+      // The deletion's step lands on remX + 1, the insertion's on addX; the deletion lands
+      // at least as far into the old text exactly when remX >= addX - 1.
+      const byDel = canDel ? remX : -2;
+      const byIns = canIns ? addX - 1 : -2;
+      let x = byDel >= byIns ? remX + 1 : addX;
+      let y = x - k;
+      const aAt = aLo + x;
+      const bAt = bLo + y;
+      const room = Math.min(n - x, m - y);
+      let s = 0;
+      while (s < room && aIds[aAt + s] === bIds[bAt + s]) s++;
+      x += s;
+      row[j] = x;
+      if (x === n && x - k === m) {
+        foundD = d;
+        foundK = k;
+        break;
       }
     }
-    rows.push(row);
   }
 
   // Walk the winning path back: at each (d, k) the same comparison that chose the step forward
-  // names it again, and the row difference across the step is the snake that followed it.
-  const steps = [];
+  // names it again, and the row difference across the step is the snake that followed it. The
+  // steps are packed into one array: at index d - 1, snake + 1 for a deletion, its negation
+  // for an insertion.
+  const trace = new Int32Array(foundD);
   let k = foundK;
   for (let d = foundD; d >= 1; d--) {
     const prev = rows[d - 1];
@@ -128,7 +140,8 @@ function middleSegments(aIds, bIds, aLo, aHi, bLo, bHi) {
     const byDel = canDel ? remX : -2;
     const byIns = canIns ? addX - 1 : -2;
     const del = byDel >= byIns;
-    steps.push({ del, snake: x - (del ? remX + 1 : addX) });
+    const snake = x - (del ? remX + 1 : addX);
+    trace[d - 1] = del ? snake + 1 : -snake - 1;
     k = del ? k - 1 : k + 1;
   }
 
@@ -143,22 +156,29 @@ function middleSegments(aIds, bIds, aLo, aHi, bLo, bHi) {
     ins = 0;
   };
   if (rows[0][0] > 0) segments.push({ keep: rows[0][0] });
-  for (let i = steps.length - 1; i >= 0; i--) {
-    if (steps[i].del) dels++;
-    else ins++;
-    if (steps[i].snake > 0) {
+  for (let i = 0; i < trace.length; i++) {
+    const v = trace[i];
+    let snake;
+    if (v > 0) {
+      dels++;
+      snake = v - 1;
+    } else {
+      ins++;
+      snake = -v - 1;
+    }
+    if (snake > 0) {
       flushChange();
-      segments.push({ keep: steps[i].snake });
+      segments.push({ keep: snake });
     }
   }
   flushChange();
   return segments;
 }
 
-/** The patch of the two texts, from their lines and the whole script's segments. */
-function buildPatch(oldLines, newLines, segments) {
-  const n = oldLines.length;
-  const m = newLines.length;
+/** The patch of the two texts, from their scans and the whole script's segments. */
+function buildPatch(oldText, oldScan, newText, newScan, segments) {
+  const n = oldScan.ids.length;
+  const m = newScan.ids.length;
   const changes = [];
   let o = 0;
   let p = 0;
@@ -187,9 +207,19 @@ function buildPatch(oldLines, newLines, segments) {
   }
 
   const parts = [`makefun-diff/1 old=${n} new=${m} hunks=${hunks.length} deleted=${deleted} inserted=${inserted}\n`];
-  const emit = (op, line) => {
-    parts.push(line.endsWith('\n') ? op + line : `${op}${line}\n%\n`);
+  // One printed line: its op, the line itself sliced from its text, and — when the line ends
+  // its text without a newline — the newline it is written with and its "%" line.
+  const emit = (op, text, starts, i) => {
+    const start = starts[i];
+    const end = i + 1 < starts.length ? starts[i + 1] : text.length;
+    if (end > start && text.charCodeAt(end - 1) === 10) {
+      parts.push(op, text.slice(start, end));
+    } else {
+      parts.push(op, text.slice(start, end), '\n%\n');
+    }
   };
+  const oldStarts = oldScan.starts;
+  const newStarts = newScan.starts;
   for (const h of hunks) {
     const first = h[0];
     const last = h[h.length - 1];
@@ -201,21 +231,23 @@ function buildPatch(oldLines, newLines, segments) {
     parts.push(`@ ${oldStart + 1} ${oldEnd - oldStart} ${newStart + 1} ${newEnd - newStart}\n`);
     let at = oldStart;
     for (const c of h) {
-      while (at < c.o) emit('=', oldLines[at++]);
-      for (let i = 0; i < c.dels; i++) emit('-', oldLines[c.o + i]);
-      for (let i = 0; i < c.ins; i++) emit('+', newLines[c.p + i]);
+      while (at < c.o) emit('=', oldText, oldStarts, at++);
+      for (let i = 0; i < c.dels; i++) emit('-', oldText, oldStarts, c.o + i);
+      for (let i = 0; i < c.ins; i++) emit('+', newText, newStarts, c.p + i);
       at = c.o + c.dels;
     }
-    while (at < oldEnd) emit('=', oldLines[at++]);
+    while (at < oldEnd) emit('=', oldText, oldStarts, at++);
   }
   return parts.join('');
 }
 
 /** makefun-diff 1.0.0's answer for one case's input { old, new }. */
 export function run(input) {
-  const oldLines = splitLines(input.old);
-  const newLines = splitLines(input.new);
-  const [aIds, bIds] = internAll(oldLines, newLines);
+  const table = new Map();
+  const oldScan = scan(input.old, table);
+  const newScan = scan(input.new, table);
+  const aIds = oldScan.ids;
+  const bIds = newScan.ids;
   const n = aIds.length;
   const m = bIds.length;
 
@@ -229,5 +261,5 @@ export function run(input) {
   if (prefix > 0) segments.push({ keep: prefix });
   segments.push(...middleSegments(aIds, bIds, prefix, n - suffix, prefix, m - suffix));
   if (suffix > 0) segments.push({ keep: suffix });
-  return buildPatch(oldLines, newLines, segments);
+  return buildPatch(input.old, oldScan, input.new, newScan, segments);
 }
